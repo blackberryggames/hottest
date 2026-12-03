@@ -1,16 +1,17 @@
 /**
  * YouTube Viewer — Express server
- * Uses yt-dlp to download videos to a local cache, then serves with Range support.
+ * 360p / 720p: yt-dlp gets URL, proxied live (plays in ~3s, seekable)
+ * 1080p: yt-dlp downloads to file, served with Range support
  */
 
 import express from "express";
 import { spawn } from "child_process";
+import { pipeline } from "stream/promises";
+import { Readable } from "stream";
 import fs from "fs";
 import path from "path";
 import os from "os";
 import { fileURLToPath } from "url";
-import { pipeline } from "stream/promises";
-import { Readable } from "stream";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -19,8 +20,9 @@ const PORT = process.env.PORT || 8080;
 const CACHE_DIR = path.join(os.tmpdir(), "yt-cache");
 fs.mkdirSync(CACHE_DIR, { recursive: true });
 
-const inFlight = new Map();  // key -> Promise<filePath>
-const dlErrors = new Map();  // key -> error message
+const inFlight  = new Map(); // key -> Promise<filePath>  (1080p downloads)
+const dlErrors  = new Map(); // key -> error string
+const urlCache  = new Map(); // key -> { url, exp }       (360p/720p URLs)
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -38,7 +40,7 @@ app.use((req, res, next) => {
 app.use(express.static(path.join(__dirname, "public")));
 
 // ---------------------------------------------------------------------------
-// Helpers
+// yt-dlp helpers
 // ---------------------------------------------------------------------------
 function runYtdlp(args) {
   return new Promise((resolve, reject) => {
@@ -46,7 +48,7 @@ function runYtdlp(args) {
     let out = "", err = "";
     proc.stdout.on("data", d => { out += d; });
     proc.stderr.on("data", d => { err += d; process.stdout.write(d); });
-    proc.on("error", e => reject(new Error(`yt-dlp not found: ${e.message}`)));
+    proc.on("error", e => reject(new Error(`yt-dlp not found — install it first: ${e.message}`)));
     proc.on("close", code => {
       if (code === 0) resolve(out.trim());
       else reject(new Error(`yt-dlp (${code}): ${err.slice(-400)}`));
@@ -54,52 +56,54 @@ function runYtdlp(args) {
   });
 }
 
-const FMT = {
-  "360p":  "18/best[height<=360][ext=mp4]/best[height<=360]",
-  "720p":  "22/best[height<=720][ext=mp4]/best[height<=720]",
-  "1080p": "bestvideo[height<=1080]+bestaudio[ext=m4a]/best[height<=1080]",
-};
+// Get a direct stream URL via yt-dlp; cache for 3 hours (URLs stay valid ~6h)
+async function getStreamUrl(videoId, format) {
+  const key = `${videoId}_${format}`;
+  const hit = urlCache.get(key);
+  if (hit && hit.exp > Date.now()) return hit.url;
+  const url = await runYtdlp([
+    "--no-warnings", "--get-url", "-f", format, "--",
+    `https://www.youtube.com/watch?v=${videoId}`,
+  ]);
+  urlCache.set(key, { url, exp: Date.now() + 3 * 60 * 60 * 1000 });
+  return url;
+}
 
-async function downloadVideo(videoId, quality) {
+// Download a video fully to disk with yt-dlp (used for 1080p)
+async function downloadToFile(videoId, quality) {
   const key = `${videoId}_${quality}`;
   const filePath = path.join(CACHE_DIR, `${key}.mp4`);
-
   if (fs.existsSync(filePath) && fs.statSync(filePath).size > 0) return filePath;
   if (inFlight.has(key)) return inFlight.get(key);
 
   const job = (async () => {
-    const fmt = FMT[quality] || FMT["360p"];
     await runYtdlp([
       "--no-warnings",
-      "-f", fmt,
+      "-f", "bestvideo[height<=1080]+bestaudio[ext=m4a]/best[height<=1080]",
       "--merge-output-format", "mp4",
       "-o", filePath,
       "--",
       `https://www.youtube.com/watch?v=${videoId}`,
     ]);
     if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
-      throw new Error("Download produced no output file");
+      throw new Error("Download produced no file");
     }
     return filePath;
   })();
 
   inFlight.set(key, job);
-  try {
-    return await job;
-  } finally {
-    inFlight.delete(key);
-  }
+  try { return await job; }
+  finally { inFlight.delete(key); }
 }
 
 function serveFile(filePath, req, res) {
-  const stat = fs.statSync(filePath);
-  const total = stat.size;
+  const total = fs.statSync(filePath).size;
+  Object.entries(CORS).forEach(([k, v]) => res.setHeader(k, v));
   res.setHeader("Content-Type", "video/mp4");
   res.setHeader("Accept-Ranges", "bytes");
   res.setHeader("Cache-Control", "public, max-age=3600");
-  Object.entries(CORS).forEach(([k, v]) => res.setHeader(k, v));
 
-  const range = req.headers["range"];
+  const range = req.headers.range;
   if (range) {
     const m = /bytes=(\d*)-(\d*)/.exec(range);
     let start = m?.[1] ? parseInt(m[1]) : 0;
@@ -141,12 +145,9 @@ app.get("/search", async (req, res) => {
       },
       body: JSON.stringify({
         query,
-        context: {
-          client: { clientName: "WEB", clientVersion: "2.20231121.08.00", hl: "en", gl: "US" },
-        },
+        context: { client: { clientName: "WEB", clientVersion: "2.20231121.08.00", hl: "en", gl: "US" } },
       }),
     });
-
     if (!r.ok) throw new Error(`YouTube returned ${r.status}`);
     const data = await r.json();
 
@@ -177,11 +178,60 @@ app.get("/search", async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// GET /prepare?v=VIDEO_ID&q=360p — kick off download, report readiness
+// GET /ytstream?v=VIDEO_ID&q=360p|720p
+// yt-dlp fetches a direct URL, we proxy it live (Range-aware, seekable)
+// ---------------------------------------------------------------------------
+app.get("/ytstream", async (req, res) => {
+  const videoId = req.query.v;
+  const quality = req.query.q || "360p";
+  if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+    return res.status(400).json({ error: "Bad video ID" });
+  }
+
+  // Format 18 = 360p progressive (video+audio), 22 = 720p progressive
+  const fmtMap = { "360p": "18", "720p": "22" };
+  const fmt = fmtMap[quality];
+  if (!fmt) return res.status(400).json({ error: "Use /stream for 1080p" });
+
+  let streamUrl;
+  try {
+    streamUrl = await getStreamUrl(videoId, fmt);
+  } catch (err) {
+    console.error("yt-dlp URL error:", err.message);
+    return res.status(502).json({ error: err.message });
+  }
+
+  const headers = {
+    "User-Agent": "Mozilla/5.0 (compatible)",
+    "Referer": "https://www.youtube.com/",
+    "Origin": "https://www.youtube.com",
+  };
+  if (req.headers.range) headers.Range = req.headers.range;
+
+  Object.entries(CORS).forEach(([k, v]) => res.setHeader(k, v));
+
+  try {
+    const upstream = await fetch(streamUrl, { headers, redirect: "follow" });
+    res.status(upstream.status);
+    res.setHeader("Content-Type", upstream.headers.get("Content-Type") || "video/mp4");
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Cache-Control", "no-store");
+    for (const h of ["Content-Length", "Content-Range"]) {
+      const v = upstream.headers.get(h);
+      if (v) res.setHeader(h, v);
+    }
+    await pipeline(Readable.fromWeb(upstream.body), res);
+  } catch (err) {
+    if (!res.headersSent) res.status(502).json({ error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// GET /prepare?v=VIDEO_ID&q=1080p — kick off 1080p download, poll readiness
 // ---------------------------------------------------------------------------
 app.get("/prepare", (req, res) => {
   const videoId = req.query.v;
-  const quality = req.query.q || "360p";
+  const quality = req.query.q || "1080p";
   if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
     return res.status(400).json({ error: "Bad video ID" });
   }
@@ -189,16 +239,13 @@ app.get("/prepare", (req, res) => {
   const key = `${videoId}_${quality}`;
   const filePath = path.join(CACHE_DIR, `${key}.mp4`);
 
-  if (fs.existsSync(filePath) && fs.statSync(filePath).size > 0) {
-    return res.json({ ready: true });
-  }
+  if (fs.existsSync(filePath) && fs.statSync(filePath).size > 0) return res.json({ ready: true });
   if (dlErrors.has(key)) {
-    const msg = dlErrors.get(key);
-    dlErrors.delete(key);
+    const msg = dlErrors.get(key); dlErrors.delete(key);
     return res.status(502).json({ ready: false, error: msg });
   }
   if (!inFlight.has(key)) {
-    downloadVideo(videoId, quality).catch(e => {
+    downloadToFile(videoId, quality).catch(e => {
       console.error("download error:", e.message);
       dlErrors.set(key, e.message);
     });
@@ -207,48 +254,19 @@ app.get("/prepare", (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// GET /stream?v=VIDEO_ID&q=360p — wait for download, serve file
+// GET /stream?v=VIDEO_ID&q=1080p — serve downloaded file with Range support
 // ---------------------------------------------------------------------------
 app.get("/stream", async (req, res) => {
   const videoId = req.query.v;
-  const quality = req.query.q || "360p";
+  const quality = req.query.q || "1080p";
   if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
     return res.status(400).json({ error: "Bad video ID" });
   }
   try {
-    const filePath = await downloadVideo(videoId, quality);
+    const filePath = await downloadToFile(videoId, quality);
     serveFile(filePath, req, res);
   } catch (err) {
     if (!res.headersSent) res.status(502).json({ error: err.message });
-  }
-});
-
-// ---------------------------------------------------------------------------
-// GET /info?v=VIDEO_ID — video title/thumbnail for display
-// ---------------------------------------------------------------------------
-app.get("/info", async (req, res) => {
-  const videoId = req.query.v;
-  if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
-    return res.status(400).json({ error: "Bad video ID" });
-  }
-  try {
-    const json = await runYtdlp([
-      "--no-warnings",
-      "--dump-json",
-      "--skip-download",
-      "--",
-      `https://www.youtube.com/watch?v=${videoId}`,
-    ]);
-    const d = JSON.parse(json);
-    res.json({
-      id: videoId,
-      title: d.title || "Unknown",
-      author: d.uploader || d.channel || "Unknown",
-      duration: d.duration || 0,
-      thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-    });
-  } catch (err) {
-    res.status(502).json({ error: err.message });
   }
 });
 

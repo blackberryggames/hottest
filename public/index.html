@@ -180,6 +180,10 @@
     }
 
     // ---- Player ----
+    // 360p + 720p: live proxy via /ytstream (plays in ~3s, seekable)
+    // 1080p: download-to-file via /prepare + /stream
+    const LIVE_QUALITIES = new Set(["360p", "720p"]);
+
     async function loadVideo(videoId, title, channel, el) {
       document.querySelectorAll(".result-item").forEach(e => e.classList.remove("active"));
       el.classList.add("active");
@@ -191,15 +195,8 @@
       $("videoTitleText").textContent = title;
       $("videoChannelText").textContent = channel;
 
-      $("videoWrap").innerHTML = `
-        <div class="video-placeholder">
-          <span class="icon" style="font-size:36px">⬇️</span>
-          <p><span class="dots">Downloading 360p</span></p>
-          <small>yt-dlp is fetching the video — usually 10–60s</small>
-        </div>`;
-
       buildQualityBar();
-      startDownload(videoId, "360p");
+      playQuality(videoId, "360p");
     }
 
     function buildQualityBar() {
@@ -207,72 +204,91 @@
       for (const q of ["360p", "720p", "1080p"]) {
         const btn = document.createElement("button");
         btn.className = "q-btn" + (q === activeQuality ? " active" : "");
-        btn.textContent = q;
+        btn.textContent = q + (q === "1080p" ? " ⬇" : "");
+        btn.title = q === "1080p" ? "1080p requires a full download first" : q;
         btn.dataset.q = q;
-        btn.addEventListener("click", () => switchQuality(q));
+        btn.addEventListener("click", () => {
+          if (q !== activeQuality) {
+            activeQuality = q;
+            document.querySelectorAll(".q-btn").forEach(b => b.classList.toggle("active", b.dataset.q === q));
+            playQuality(activeVideoId, q);
+          }
+        });
         $("qualityBar").appendChild(btn);
       }
     }
 
-    function switchQuality(q) {
-      if (q === activeQuality) return;
-      activeQuality = q;
-      document.querySelectorAll(".q-btn").forEach(b => b.classList.toggle("active", b.dataset.q === q));
-
-      const videoId = activeVideoId;
-      const key = `${videoId}_${q}`;
-      const cached = localCache.has(key);
-
-      if (cached) {
-        playStream(videoId, q);
+    function playQuality(videoId, quality) {
+      if (LIVE_QUALITIES.has(quality)) {
+        playLive(videoId, quality);
       } else {
-        $("videoWrap").innerHTML = `
-          <div class="video-placeholder">
-            <span class="icon" style="font-size:36px">⬇️</span>
-            <p><span class="dots">Downloading ${q}</span></p>
-            <small>yt-dlp is fetching the video</small>
-          </div>`;
-        setStatus("");
-        startDownload(videoId, q);
+        startFileDownload(videoId, quality);
       }
     }
 
-    const localCache = new Set(); // tracks which (videoId, quality) are ready on server
+    function playLive(videoId, quality) {
+      setStatus("Fetching " + quality + " URL…");
+      $("videoWrap").innerHTML = `<div class="video-placeholder"><span class="icon" style="font-size:32px">⏳</span><p><span class="dots">Starting ${quality}</span></p><small>yt-dlp is getting the stream URL (~3s)</small></div>`;
 
-    function startDownload(videoId, quality) {
-      setStatus("");
-      // Kick off server-side download
-      fetch(`/prepare?v=${videoId}&q=${quality}`).catch(() => {});
-      // Start polling
-      pollReady(videoId, quality, 0);
+      const v = document.createElement("video");
+      v.controls = true;
+      v.autoplay = true;
+      v.style.cssText = "width:100%;height:100%";
+      v.src = `/ytstream?v=${videoId}&q=${quality}`;
+
+      v.addEventListener("loadstart", () => {
+        if (videoId === activeVideoId) {
+          $("videoWrap").innerHTML = "";
+          $("videoWrap").appendChild(v);
+          setStatus(quality + " — loading stream…");
+        }
+      });
+      v.addEventListener("playing", () => setStatus(quality + " — playing"));
+      v.addEventListener("error", () => {
+        if (videoId === activeVideoId) setStatus("Stream failed — try a different quality", true);
+      });
+
+      // Show player as soon as metadata arrives
+      v.addEventListener("loadedmetadata", () => {
+        if (videoId === activeVideoId && !$("videoWrap").contains(v)) {
+          $("videoWrap").innerHTML = "";
+          $("videoWrap").appendChild(v);
+        }
+      });
     }
 
-    async function pollReady(videoId, quality, attempt) {
-      if (videoId !== activeVideoId || quality !== activeQuality) return; // stale
+    const fileReady = new Set();
 
+    function startFileDownload(videoId, quality) {
+      if (fileReady.has(`${videoId}_${quality}`)) {
+        playFromFile(videoId, quality);
+        return;
+      }
+      $("videoWrap").innerHTML = `<div class="video-placeholder"><span class="icon" style="font-size:36px">⬇️</span><p><span class="dots">Downloading ${quality}</span></p><small>Full download needed for 1080p — usually 1–3 min</small></div>`;
+      fetch(`/prepare?v=${videoId}&q=${quality}`).catch(() => {});
+      pollFile(videoId, quality, 0);
+    }
+
+    async function pollFile(videoId, quality, attempt) {
+      if (videoId !== activeVideoId || quality !== activeQuality) return;
       try {
         const r = await fetch(`/prepare?v=${videoId}&q=${quality}`);
         const data = await r.json();
-
         if (videoId !== activeVideoId || quality !== activeQuality) return;
-
         if (data.ready) {
-          localCache.add(`${videoId}_${quality}`);
-          playStream(videoId, quality);
+          fileReady.add(`${videoId}_${quality}`);
+          playFromFile(videoId, quality);
         } else if (data.error) {
           setStatus("Error: " + data.error, true);
           $("videoWrap").innerHTML = `<div class="video-placeholder" style="color:#f55">${esc(data.error)}</div>`;
         } else {
-          const elapsed = attempt * 3;
-          setStatus(`Downloading${elapsed > 0 ? " (" + elapsed + "s)" : ""}…`);
-          setTimeout(() => pollReady(videoId, quality, attempt + 1), 3000);
+          setStatus(`Downloading 1080p (${attempt * 3}s elapsed)…`);
+          setTimeout(() => pollFile(videoId, quality, attempt + 1), 3000);
         }
-      } catch {
-        setTimeout(() => pollReady(videoId, quality, attempt + 1), 4000);
-      }
+      } catch { setTimeout(() => pollFile(videoId, quality, attempt + 1), 4000); }
     }
 
-    function playStream(videoId, quality) {
+    function playFromFile(videoId, quality) {
       const v = document.createElement("video");
       v.controls = true;
       v.autoplay = true;

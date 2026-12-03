@@ -6,7 +6,7 @@
       "version": "22"
     }
   },
-  "postCreateCommand": "npm install && sudo apt-get update -qq && sudo apt-get install -y ffmpeg python3 && sudo curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && sudo chmod +x /usr/local/bin/yt-dlp",
+  "postCreateCommand": "npm install && sudo apt-get update -qq && sudo apt-get install -y ffmpeg python3 && sudo curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o /usr/local/bin/yt-dlp && sudo chmod +x /usr/local/bin/yt-dlp",
   "postStartCommand": "nohup npm start > /tmp/yt-server.log 2>&1 &",
   "forwardPorts": [8080],
   "portsAttributes": {
