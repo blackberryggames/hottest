@@ -1,0 +1,21 @@
+{
+  "name": "YT Viewer",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-22.04",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    }
+  },
+  "postCreateCommand": "npm install && sudo apt-get update -qq && sudo apt-get install -y ffmpeg",
+  "postStartCommand": "nohup npm start > /tmp/yt-server.log 2>&1 &",
+  "forwardPorts": [8080],
+  "portsAttributes": {
+    "8080": {
+      "label": "YT Viewer",
+      "onAutoForward": "openBrowser"
+    }
+  },
+  "remoteEnv": {
+    "PORT": "8080"
+  }
+}
