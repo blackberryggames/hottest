@@ -282,16 +282,28 @@
       document.querySelectorAll(".q-btn").forEach(b => b.classList.toggle("active", b.dataset.q === q));
 
       if (s.hasAudio) {
-        // Progressive — direct proxy play
+        // Use yt-dlp backed stream for reliability
         const v = document.createElement("video");
         v.controls = true;
         v.autoplay = true;
         v.style.cssText = "width:100%;height:100%";
-        v.src = s.proxyUrl;
-        v.onerror = () => setStatus("Playback error — try another quality", true);
+        v.src = `/ytstream?v=${activeVideoId}&q=${q}`;
+        setStatus(q + " — loading" + (q === "360p" ? " (may take a few seconds)" : ""));
+
+        let started = false;
+        v.addEventListener("playing", () => {
+          started = true;
+          setStatus(q + " — playing via yt-dlp");
+        });
+        v.addEventListener("error", () => {
+          if (!started) {
+            setStatus("Stream failed — trying fallback proxy…");
+            v.src = s.proxyUrl;
+          }
+        });
+
         $("videoWrap").innerHTML = "";
         $("videoWrap").appendChild(v);
-        setStatus(q + " — direct stream");
       } else {
         // Adaptive — server mux needed
         setStatus("Preparing " + q + " — downloading & muxing (may take ~30s)…");

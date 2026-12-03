@@ -140,6 +140,79 @@ app.get("/info", async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// GET /ytstream?v=VIDEO_ID&q=360p — yt-dlp backed streaming (most reliable)
+// ---------------------------------------------------------------------------
+async function ytdlpGetUrl(videoId, format) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn("yt-dlp", [
+      "--no-warnings",
+      "--get-url",
+      "-f", format,
+      "--",
+      `https://www.youtube.com/watch?v=${videoId}`,
+    ]);
+    let out = "", err = "";
+    proc.stdout.on("data", d => { out += d; });
+    proc.stderr.on("data", d => { err += d; });
+    proc.on("error", reject);
+    proc.on("close", code => {
+      const url = out.trim().split("\n")[0];
+      if (code === 0 && url) resolve(url);
+      else reject(new Error(`yt-dlp failed (${code}): ${err.slice(-300)}`));
+    });
+  });
+}
+
+app.get("/ytstream", async (req, res) => {
+  const videoId = req.query.v;
+  const quality = req.query.q || "360p";
+  if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+    return res.status(400).json({ error: "Missing or invalid video ID" });
+  }
+
+  const fmtMap = {
+    "360p":  "18/best[height<=360][ext=mp4]/best[height<=360]",
+    "720p":  "22/best[height<=720][ext=mp4]/best[height<=720]",
+    "1080p": "137+140/best[height<=1080][ext=mp4]/best[height<=1080]",
+  };
+  const fmt = fmtMap[quality] || fmtMap["360p"];
+
+  let streamUrl;
+  try {
+    streamUrl = await ytdlpGetUrl(videoId, fmt);
+  } catch (err) {
+    console.error("yt-dlp error:", err.message);
+    return res.status(502).json({ error: err.message });
+  }
+
+  const headers = {
+    "User-Agent": "Mozilla/5.0 (compatible; FlyProxy/1.0)",
+    "Referer": "https://www.youtube.com/",
+    "Origin": "https://www.youtube.com",
+  };
+  if (req.headers["range"]) headers["Range"] = req.headers["range"];
+
+  Object.entries(CORS_HEADERS).forEach(([k, v]) => res.setHeader(k, v));
+
+  try {
+    const upstream = await fetch(streamUrl, { headers, redirect: "follow" });
+    res.status(upstream.status);
+    res.setHeader("Content-Type", upstream.headers.get("Content-Type") || "video/mp4");
+    res.setHeader("Cache-Control", "public, max-age=600");
+    res.setHeader("Accept-Ranges", "bytes");
+    const cl = upstream.headers.get("Content-Length");
+    const cr = upstream.headers.get("Content-Range");
+    const ar = upstream.headers.get("Accept-Ranges");
+    if (cl) res.setHeader("Content-Length", cl);
+    if (cr) res.setHeader("Content-Range", cr);
+    if (ar) res.setHeader("Accept-Ranges", ar);
+    await pipeline(Readable.fromWeb(upstream.body), res);
+  } catch (err) {
+    if (!res.headersSent) res.status(502).json({ error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // GET /proxy?url=ENCODED_URL
 // ---------------------------------------------------------------------------
 app.get("/proxy", async (req, res) => {
