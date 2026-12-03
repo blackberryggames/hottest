@@ -50,24 +50,24 @@ app.get("/search", async (req, res) => {
 
   const API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
   const endpoint = `https://www.youtube.com/youtubei/v1/search?key=${API_KEY}&prettyPrint=false`;
-  const UA = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
 
   try {
     const r = await fetch(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "User-Agent": UA,
-        "X-YouTube-Client-Name": "3",
-        "X-YouTube-Client-Version": "20.10.38",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "X-YouTube-Client-Name": "1",
+        "X-YouTube-Client-Version": "2.20231121.08.00",
+        "Origin": "https://www.youtube.com",
+        "Referer": "https://www.youtube.com/",
       },
       body: JSON.stringify({
         query,
         context: {
           client: {
-            clientName: "ANDROID",
-            clientVersion: "20.10.38",
-            userAgent: UA,
+            clientName: "WEB",
+            clientVersion: "2.20231121.08.00",
             hl: "en",
             gl: "US",
           },
@@ -81,23 +81,31 @@ app.get("/search", async (req, res) => {
     }
 
     const data = await r.json();
-    const contents =
-      data?.contents?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer?.contents || [];
+
+    // WEB client wraps results in twoColumnSearchResultsRenderer;
+    // fall back to flat sectionListRenderer for other clients.
+    const sections =
+      data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents ||
+      data?.contents?.sectionListRenderer?.contents ||
+      [];
 
     const results = [];
-    for (const item of contents) {
-      const vr = item.videoRenderer;
-      if (!vr || !vr.videoId) continue;
-      results.push({
-        id: vr.videoId,
-        title: vr.title?.runs?.[0]?.text || "Unknown",
-        channel: vr.ownerText?.runs?.[0]?.text || "Unknown",
-        thumbnail:
-          vr.thumbnail?.thumbnails?.slice(-1)?.[0]?.url ||
-          `https://i.ytimg.com/vi/${vr.videoId}/hqdefault.jpg`,
-        duration: vr.lengthText?.simpleText || "",
-        views: vr.viewCountText?.simpleText || "",
-      });
+    for (const section of sections) {
+      const items = section?.itemSectionRenderer?.contents || [];
+      for (const item of items) {
+        const vr = item.videoRenderer;
+        if (!vr || !vr.videoId) continue;
+        results.push({
+          id: vr.videoId,
+          title: vr.title?.runs?.[0]?.text || "Unknown",
+          channel: vr.ownerText?.runs?.[0]?.text || "Unknown",
+          thumbnail:
+            vr.thumbnail?.thumbnails?.slice(-1)?.[0]?.url ||
+            `https://i.ytimg.com/vi/${vr.videoId}/hqdefault.jpg`,
+          duration: vr.lengthText?.simpleText || "",
+          views: vr.viewCountText?.simpleText || "",
+        });
+      }
     }
 
     res.json(results);
